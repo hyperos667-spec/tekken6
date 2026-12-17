@@ -1,0 +1,1090 @@
+# Membangun PPSSPP v2.0 dari kode sumber resmi, lengkap dengan peluncur Tekken 6.
+# Hasilnya satu APK mandiri. Kode PPSSPP berlisensi GPLv2+ (https://github.com/hrydgard/ppsspp).
+name: Tekken 6 APK
+run-name: Bangun APK Tekken 6 (#${{ github.run_number }})
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Bangun APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+
+    steps:
+      - name: Ambil kode sumber PPSSPP v2.0
+        uses: actions/checkout@v7
+        with:
+          repository: hrydgard/ppsspp
+          ref: v2.0
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Kosongkan ruang disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Pasang JDK 17
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+
+      - name: Tempel peluncur Tekken 6
+        run: |
+          cat > patch.py <<'PY_EOF'
+          #!/usr/bin/env python3
+          """Menempelkan peluncur Tekken 6 ke kode sumber PPSSPP (dijalankan dari akar repo PPSSPP)."""
+          import pathlib
+          import re
+          import sys
+
+          root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".")
+          APP_ID = "id.peluncur.t6game"
+
+
+          def read(p):
+              return (root / p).read_text(encoding="utf-8")
+
+
+          def write(p, s):
+              (root / p).write_text(s, encoding="utf-8")
+
+
+          # 1. Manifest: hapus ikon peluncur milik PPSSPP, jadikan LauncherActivity satu-satunya ikon.
+          manifest = read("android/AndroidManifest.xml")
+          main_filter = re.compile(
+              r'[ \t]*<intent-filter>\s*<action android:name="android\.intent\.action\.MAIN"\s*/>.*?</intent-filter>[ \t]*\n',
+              re.S)
+          assert len(main_filter.findall(manifest)) == 1, "filter MAIN PPSSPP tidak ditemukan tepat satu kali"
+          manifest = main_filter.sub("", manifest, count=1)
+
+          anchor = re.search(r'\n([ \t]*)<activity\s+android:name="\.ShortcutActivity"', manifest)
+          assert anchor, "jangkar ShortcutActivity tidak ditemukan"
+          new_activity = """
+                  <activity
+                      android:name="id.peluncur.tekken6.LauncherActivity"
+                      android:label="Tekken 6"
+                      android:theme="@android:style/Theme.Material.NoActionBar"
+                      android:launchMode="singleTask"
+                      android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|density"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>"""
+          manifest = manifest[:anchor.start()] + new_activity + manifest[anchor.start():]
+          write("android/AndroidManifest.xml", manifest)
+
+          # 2. Gradle: id aplikasi sendiri (tidak bentrok dengan PPSSPP lain) dan hanya ABI ARM.
+          gradle = read("android/build.gradle.kts")
+          old_id = 'applicationId = "org.ppsspp.ppsspp"'
+          assert gradle.count(old_id) >= 1, "applicationId tidak ditemukan"
+          gradle = gradle.replace(old_id, 'applicationId = "%s"' % APP_ID)
+          old_abi = 'abiFilters.addAll(listOf("armeabi-v7a", "arm64-v8a", "x86_64"))'
+          assert gradle.count(old_abi) >= 1, "daftar ABI tidak ditemukan"
+          gradle = gradle.replace(old_abi, 'abiFilters.addAll(listOf("armeabi-v7a", "arm64-v8a"))', 1)
+          write("android/build.gradle.kts", gradle)
+
+          # 3. Nama aplikasi
+          strings = read("android/res/values/strings.xml")
+          assert '<string name="app_name">PPSSPP</string>' in strings, "app_name tidak ditemukan"
+          strings = strings.replace('<string name="app_name">PPSSPP</string>', '<string name="app_name">Tekken 6</string>')
+          write("android/res/values/strings.xml", strings)
+
+          # 4. Kode peluncur
+          dest = root / "android/src/id/peluncur/tekken6"
+          dest.mkdir(parents=True, exist_ok=True)
+          src = pathlib.Path("LauncherActivity.java")
+          assert src.exists(), "LauncherActivity.java tidak ada di direktori kerja"
+          (dest / "LauncherActivity.java").write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+
+          print("Patch selesai: manifest, gradle, nama aplikasi, LauncherActivity.")
+          PY_EOF
+          cat > LauncherActivity.java <<'JAVA_EOF'
+          package id.peluncur.tekken6;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.UriPermission;
+          import android.content.pm.ShortcutInfo;
+          import android.content.pm.ShortcutManager;
+          import android.content.res.ColorStateList;
+          import android.database.Cursor;
+          import android.graphics.Bitmap;
+          import android.graphics.Canvas;
+          import android.graphics.ColorFilter;
+          import android.graphics.Paint;
+          import android.graphics.Path;
+          import android.graphics.PixelFormat;
+          import android.graphics.Rect;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.Drawable;
+          import android.graphics.drawable.GradientDrawable;
+          import android.graphics.drawable.Icon;
+          import android.graphics.drawable.RippleDrawable;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.provider.OpenableColumns;
+          import android.util.TypedValue;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.WindowInsets;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          /**
+           * Peluncur bertema Tekken 6. Emulator PPSSPP sudah ada di dalam aplikasi yang sama,
+           * jadi tombol "Mulai bertarung" langsung membuka game tanpa aplikasi lain.
+           * Kode PPSSPP berlisensi GPLv2+, kode ini ikut berlisensi sama.
+           */
+          public class LauncherActivity extends Activity {
+
+              static final int BASE = 0xFF161A2C, STEEL = 0xFF222A45, EDGE = 0xFF38426A, CHALK = 0xFFF1EEE6,
+                      MIST = 0xFF9099B8, EMBER = 0xFFFF7A1A, MINT = 0xFF6FD3B0, CORAL = 0xFFF0707A;
+
+              static final int REQ_PICK = 41;
+              static final String ACTION_PLAY = "id.peluncur.tekken6.PLAY";
+              // Nama kelas dan kunci extra milik PPSSPP (dipakai juga oleh pintasan resminya).
+              static final String PPSSPP_ACTIVITY = "org.ppsspp.ppsspp.PpssppActivity";
+              static final String PPSSPP_SHORTCUT_KEY = "org.ppsspp.ppsspp.Shortcuts";
+
+              static final String[][] GUIDE = {
+                      {"Graphics",
+                              "Rendering resolution: 1x PSP",
+                              "Frameskip: Auto, maksimal 2",
+                              "Skip buffer effects: aktif",
+                              "Lazy texture caching: aktif",
+                              "Texture scaling dan anisotropic filtering: mati"},
+                      {"System",
+                              "Fast memory: aktif",
+                              "I/O timing method: Fast",
+                              "Cache full ISO in RAM: mati"},
+                      {"Kalau masih patah-patah",
+                              "Ganti backend antara OpenGL dan Vulkan di Graphics.",
+                              "Tutup aplikasi lain dan colokkan charger."}
+              };
+
+              private SharedPreferences prefs;
+
+              // ---------- siklus hidup ----------
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  prefs = getSharedPreferences("t6", MODE_PRIVATE);
+                  try {
+                      getWindow().setStatusBarColor(BASE);
+                      getWindow().setNavigationBarColor(BASE);
+                  } catch (Throwable t) {
+                      // tidak berpengaruh di Android baru
+                  }
+                  if (ACTION_PLAY.equals(getIntent().getAction()) && isoUri() != null) {
+                      launchGame();
+                      finish();
+                  }
+              }
+
+              @Override
+              protected void onNewIntent(Intent i) {
+                  super.onNewIntent(i);
+                  setIntent(i);
+                  if (ACTION_PLAY.equals(i.getAction()) && isoUri() != null) launchGame();
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  if (!isFinishing()) render();
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  super.onActivityResult(req, res, data);
+                  if (req != REQ_PICK || res != RESULT_OK || data == null || data.getData() == null) return;
+                  Uri uri = data.getData();
+                  String name = null;
+                  long size = -1;
+                  Cursor c = null;
+                  try {
+                      c = getContentResolver().query(uri,
+                              new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null);
+                      if (c != null && c.moveToFirst()) {
+                          name = c.getString(0);
+                          if (!c.isNull(1)) size = c.getLong(1);
+                      }
+                  } catch (Exception e) {
+                      // nama tidak terbaca, pakai cadangan di bawah
+                  } finally {
+                      if (c != null) c.close();
+                  }
+                  if (name == null) name = uri.getLastPathSegment();
+                  String lower = name == null ? "" : name.toLowerCase();
+                  if (!(lower.endsWith(".iso") || lower.endsWith(".cso") || lower.endsWith(".pbp") || lower.endsWith(".chd"))) {
+                      toast("File itu bukan game PSP. Pilih file .iso, .cso, .pbp, atau .chd.");
+                      return;
+                  }
+                  try {
+                      getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                  } catch (Exception e) {
+                      toast("Izin akses file tidak bisa disimpan. Coba pilih file lewat menu Penyimpanan internal.");
+                      return;
+                  }
+                  prefs.edit()
+                          .putString("iso_uri", uri.toString())
+                          .putString("iso_name", name)
+                          .putLong("iso_size", size)
+                          .apply();
+              }
+
+              // ---------- status ----------
+
+              private boolean hasPermission(Uri u) {
+                  for (UriPermission p : getContentResolver().getPersistedUriPermissions()) {
+                      if (p.getUri().equals(u) && p.isReadPermission()) return true;
+                  }
+                  return false;
+              }
+
+              private Uri isoUri() {
+                  String s = prefs.getString("iso_uri", null);
+                  if (s == null) return null;
+                  Uri u = Uri.parse(s);
+                  return hasPermission(u) ? u : null;
+              }
+
+              // ---------- aksi ----------
+
+              private void pickFile() {
+                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType("*/*");
+                  i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                  try {
+                      startActivityForResult(i, REQ_PICK);
+                  } catch (Exception e) {
+                      toast("Pemilih file tidak tersedia di HP ini.");
+                  }
+              }
+
+              private Intent ppssppIntent() {
+                  Intent i = new Intent(Intent.ACTION_VIEW);
+                  i.setClassName(getPackageName(), PPSSPP_ACTIVITY);
+                  return i;
+              }
+
+              private void launchGame() {
+                  Uri uri = isoUri();
+                  if (uri == null) {
+                      toast("Pilih file game dulu.");
+                      return;
+                  }
+                  // Sama seperti pintasan resmi PPSSPP: URI di data dan di extra.
+                  Intent i = ppssppIntent();
+                  i.setData(uri);
+                  i.putExtra(PPSSPP_SHORTCUT_KEY, uri.toString());
+                  i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                          | Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                  try {
+                      startActivity(i);
+                  } catch (Exception e) {
+                      toast("Gagal membuka emulator: " + e.getMessage());
+                  }
+              }
+
+              private void openMenu() {
+                  Intent i = ppssppIntent();
+                  i.setAction(Intent.ACTION_MAIN);
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                  try {
+                      startActivity(i);
+                  } catch (Exception e) {
+                      toast("Gagal membuka menu PPSSPP: " + e.getMessage());
+                  }
+              }
+
+              private void pinShortcut() {
+                  if (Build.VERSION.SDK_INT < 26) {
+                      toast("Pintasan butuh Android 8 atau lebih baru.");
+                      return;
+                  }
+                  try {
+                      ShortcutManager sm = (ShortcutManager) getSystemService(Context.SHORTCUT_SERVICE);
+                      if (sm == null || !sm.isRequestPinShortcutSupported()) {
+                          toast("Layar utama HP ini tidak mendukung pintasan.");
+                          return;
+                      }
+                      Intent in = new Intent(this, LauncherActivity.class).setAction(ACTION_PLAY);
+                      Bitmap bmp = toBitmap(getPackageManager().getApplicationIcon(getPackageName()), dp(96));
+                      ShortcutInfo info = new ShortcutInfo.Builder(this, "t6-play")
+                              .setShortLabel("Tekken 6")
+                              .setLongLabel("Mulai Tekken 6")
+                              .setIcon(Icon.createWithBitmap(bmp))
+                              .setIntent(in)
+                              .build();
+                      sm.requestPinShortcut(info, null);
+                  } catch (Exception e) {
+                      toast("Pintasan gagal dibuat: " + e.getMessage());
+                  }
+              }
+
+              private Bitmap toBitmap(Drawable d, int size) {
+                  Bitmap b = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+                  Canvas c = new Canvas(b);
+                  d.setBounds(0, 0, size, size);
+                  d.draw(c);
+                  return b;
+              }
+
+              private void toast(String s) {
+                  Toast.makeText(this, s, Toast.LENGTH_LONG).show();
+              }
+
+              // ---------- tampilan ----------
+
+              private void render() {
+                  View v;
+                  try {
+                      v = buildScreen();
+                  } catch (Throwable t) {
+                      v = fallbackScreen(t);
+                  }
+                  setContentView(v);
+              }
+
+              private int dp(float v) {
+                  return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
+                          getResources().getDisplayMetrics()));
+              }
+
+              private TextView tv(String s, float sp, int color, int style, boolean condensed) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+                  t.setTextColor(color);
+                  t.setTypeface(Typeface.create(condensed ? "sans-serif-condensed" : "sans-serif", style));
+                  return t;
+              }
+
+              private LinearLayout.LayoutParams lp(int w, int h, int top) {
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(w, h);
+                  p.topMargin = top;
+                  return p;
+              }
+
+              private View divider() {
+                  View v = new View(this);
+                  v.setBackgroundColor(EDGE);
+                  v.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
+                  return v;
+              }
+
+              private View row(int color, String title, String detail) {
+                  LinearLayout r = new LinearLayout(this);
+                  r.setOrientation(LinearLayout.HORIZONTAL);
+                  r.setPadding(0, dp(12), 0, dp(12));
+                  LinearLayout.LayoutParams mp = new LinearLayout.LayoutParams(dp(10), dp(20));
+                  mp.topMargin = dp(2);
+                  mp.rightMargin = dp(14);
+                  r.addView(new TabMark(this, color), mp);
+                  LinearLayout col = new LinearLayout(this);
+                  col.setOrientation(LinearLayout.VERTICAL);
+                  col.addView(tv(title, 16, CHALK, Typeface.BOLD, false));
+                  if (detail != null) {
+                      TextView d = tv(detail, 13, MIST, Typeface.NORMAL, false);
+                      d.setLineSpacing(0, 1.12f);
+                      col.addView(d);
+                  }
+                  r.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                  return r;
+              }
+
+              private TextView chip(String label, View.OnClickListener click) {
+                  TextView t = tv(label, 13, CHALK, Typeface.BOLD, false);
+                  t.setGravity(Gravity.CENTER);
+                  t.setPadding(dp(6), dp(13), dp(6), dp(13));
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(STEEL);
+                  g.setCornerRadius(dp(24));
+                  g.setStroke(dp(1), EDGE);
+                  GradientDrawable mask = new GradientDrawable();
+                  mask.setColor(0xFFFFFFFF);
+                  mask.setCornerRadius(dp(24));
+                  t.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), g, mask));
+                  t.setClickable(true);
+                  t.setOnClickListener(click);
+                  return t;
+              }
+
+              private void addChip(LinearLayout row, String label, View.OnClickListener click) {
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                  int m = dp(4);
+                  p.setMargins(row.getChildCount() == 0 ? 0 : m, 0, m, 0);
+                  row.addView(chip(label, click), p);
+              }
+
+              private View buildScreen() {
+                  final Uri iso = isoUri();
+
+                  ScrollView sv = new ScrollView(this);
+                  sv.setBackground(new PosterBackground(getResources().getDisplayMetrics().density));
+                  sv.setFillViewport(true);
+                  sv.setVerticalScrollBarEnabled(false);
+
+                  final LinearLayout col = new LinearLayout(this);
+                  col.setOrientation(LinearLayout.VERTICAL);
+                  col.setPadding(dp(20), dp(44), dp(20), dp(28));
+                  sv.addView(col, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT));
+                  if (Build.VERSION.SDK_INT >= 35) {
+                      // Android 15 ke atas menggambar sampai ke bawah bar sistem, jadi beri ruang.
+                      sv.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+                          @Override
+                          public WindowInsets onApplyWindowInsets(View v, WindowInsets in) {
+                              col.setPadding(dp(20), dp(24) + in.getSystemWindowInsetTop(), dp(20),
+                                      dp(28) + in.getSystemWindowInsetBottom());
+                              return in;
+                          }
+                      });
+                  }
+
+                  TextView title = tv("TEKKEN 6", 60, CHALK, Typeface.BOLD_ITALIC, true);
+                  title.setLetterSpacing(0.02f);
+                  col.addView(title);
+                  col.addView(tv("Peluncur PSP, emulator sudah di dalam", 16, MIST, Typeface.NORMAL, false),
+                          lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, dp(2)));
+
+                  Panel status = new Panel(this, dp(16));
+                  status.setPadding(dp(18), dp(6), dp(18), dp(6));
+                  status.addView(row(MINT, "Emulator", "PPSSPP sudah tertanam di aplikasi ini."));
+                  status.addView(divider());
+                  String gameDetail = "Belum dipilih.";
+                  if (iso != null) {
+                      long size = prefs.getLong("iso_size", -1);
+                      gameDetail = prefs.getString("iso_name", "game") + (size > 0 ? ", " + (size / 1048576) + " MB" : "");
+                  }
+                  status.addView(row(iso != null ? MINT : EMBER, "File game", gameDetail));
+                  col.addView(status, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)));
+
+                  SlashButton go = new SlashButton(this, dp(18));
+                  if (iso == null) {
+                      go.setText("Pilih file game");
+                      go.setOnClickListener(new View.OnClickListener() {
+                          @Override
+                          public void onClick(View v) {
+                              pickFile();
+                          }
+                      });
+                  } else {
+                      go.setText("Mulai bertarung");
+                      go.setOnClickListener(new View.OnClickListener() {
+                          @Override
+                          public void onClick(View v) {
+                              launchGame();
+                          }
+                      });
+                  }
+                  col.addView(go, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(68), dp(20)));
+
+                  LinearLayout chips = new LinearLayout(this);
+                  chips.setOrientation(LinearLayout.HORIZONTAL);
+                  if (iso != null) {
+                      addChip(chips, "Ganti file", new View.OnClickListener() {
+                          @Override
+                          public void onClick(View v) {
+                              pickFile();
+                          }
+                      });
+                      addChip(chips, "Pintasan", new View.OnClickListener() {
+                          @Override
+                          public void onClick(View v) {
+                              pinShortcut();
+                          }
+                      });
+                  }
+                  addChip(chips, "Menu PPSSPP", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          openMenu();
+                      }
+                  });
+                  col.addView(chips, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, dp(14)));
+
+                  final Panel guide = new Panel(this, dp(16));
+                  guide.setPadding(dp(18), dp(10), dp(18), dp(14));
+                  final LinearLayout body = new LinearLayout(this);
+                  body.setOrientation(LinearLayout.VERTICAL);
+                  body.setVisibility(View.GONE);
+                  body.addView(tv("Buka Menu PPSSPP, lalu Settings, dan atur:", 13, MIST, Typeface.NORMAL, false),
+                          lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, dp(10)));
+                  for (String[] g : GUIDE) {
+                      body.addView(tv(g[0], 14, CHALK, Typeface.BOLD, false),
+                              lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, dp(14)));
+                      for (int k = 1; k < g.length; k++) {
+                          TextView line = tv("\u2022  " + g[k], 13, MIST, Typeface.NORMAL, false);
+                          line.setLineSpacing(0, 1.12f);
+                          body.addView(line, lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, dp(4)));
+                      }
+                  }
+                  final TextView head = tv("Setelan hemat untuk HP entry level  +", 15, CHALK, Typeface.BOLD, false);
+                  head.setClickable(true);
+                  head.setPadding(0, dp(6), 0, dp(6));
+                  head.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          boolean open = body.getVisibility() == View.VISIBLE;
+                          body.setVisibility(open ? View.GONE : View.VISIBLE);
+                          head.setText("Setelan hemat untuk HP entry level  " + (open ? "+" : "\u2013"));
+                      }
+                  });
+                  guide.addView(head);
+                  guide.addView(body);
+                  col.addView(guide, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, dp(22)));
+
+                  TextView foot = tv("Aplikasi ini memakai emulator PPSSPP (GPLv2+) dan hanya menjalankan file game milikmu. "
+                          + "Tidak ada game yang disertakan.", 12, MIST, Typeface.NORMAL, false);
+                  foot.setLineSpacing(0, 1.15f);
+                  col.addView(foot, lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, dp(22)));
+                  return sv;
+              }
+
+              private View fallbackScreen(Throwable t) {
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  l.setBackgroundColor(BASE);
+                  l.setPadding(dp(24), dp(48), dp(24), dp(24));
+                  l.addView(tv("Tekken 6", 32, CHALK, Typeface.BOLD, true));
+                  l.addView(tv("Tampilan utama gagal dimuat (" + t + "). Mode sederhana dipakai.", 12, MIST, Typeface.NORMAL, false));
+                  Button pick = new Button(this);
+                  pick.setText("Pilih file game");
+                  pick.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          pickFile();
+                      }
+                  });
+                  Button play = new Button(this);
+                  play.setText("Mulai bertarung");
+                  play.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          launchGame();
+                      }
+                  });
+                  Button menu = new Button(this);
+                  menu.setText("Menu PPSSPP");
+                  menu.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          openMenu();
+                      }
+                  });
+                  l.addView(pick, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, dp(24)));
+                  l.addView(play, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, dp(8)));
+                  l.addView(menu, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, dp(8)));
+                  return l;
+              }
+
+              // ---------- komponen gambar ----------
+
+              static class Panel extends LinearLayout {
+                  private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Path path = new Path();
+                  private final float cut;
+
+                  Panel(Context c, float cut) {
+                      super(c);
+                      this.cut = cut;
+                      setOrientation(VERTICAL);
+                      setWillNotDraw(false);
+                      fill.setColor(STEEL);
+                      line.setColor(EDGE);
+                      line.setStyle(Paint.Style.STROKE);
+                      line.setStrokeWidth(2f);
+                  }
+
+                  @Override
+                  protected void onDraw(Canvas cv) {
+                      float w = getWidth(), h = getHeight(), s = 1f;
+                      path.reset();
+                      path.moveTo(cut, s);
+                      path.lineTo(w - s, s);
+                      path.lineTo(w - s, h - cut);
+                      path.lineTo(w - cut, h - s);
+                      path.lineTo(s, h - s);
+                      path.lineTo(s, cut);
+                      path.close();
+                      cv.drawPath(path, fill);
+                      cv.drawPath(path, line);
+                  }
+              }
+
+              static class SlashButton extends TextView {
+                  private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Path path = new Path();
+                  private final float cut;
+
+                  SlashButton(Context c, float cut) {
+                      super(c);
+                      this.cut = cut;
+                      setClickable(true);
+                      setGravity(Gravity.CENTER);
+                      setTextColor(0xFF1A0E02);
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+                      setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+                      setLetterSpacing(0.04f);
+                      setWillNotDraw(false);
+                  }
+
+                  @Override
+                  protected void drawableStateChanged() {
+                      super.drawableStateChanged();
+                      invalidate();
+                  }
+
+                  @Override
+                  protected void onDraw(Canvas cv) {
+                      float w = getWidth(), h = getHeight();
+                      path.reset();
+                      path.moveTo(cut, 0);
+                      path.lineTo(w, 0);
+                      path.lineTo(w - cut, h);
+                      path.lineTo(0, h);
+                      path.close();
+                      p.setColor(isPressed() ? 0xFFE06A12 : EMBER);
+                      cv.drawPath(path, p);
+                      super.onDraw(cv);
+                  }
+              }
+
+              static class TabMark extends View {
+                  private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Path path = new Path();
+
+                  TabMark(Context c, int color) {
+                      super(c);
+                      p.setColor(color);
+                  }
+
+                  @Override
+                  protected void onDraw(Canvas cv) {
+                      float w = getWidth(), h = getHeight();
+                      path.reset();
+                      path.moveTo(w * 0.4f, 0);
+                      path.lineTo(w, 0);
+                      path.lineTo(w * 0.6f, h);
+                      path.lineTo(0, h);
+                      path.close();
+                      cv.drawPath(path, p);
+                  }
+              }
+
+              static class PosterBackground extends Drawable {
+                  private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Path path = new Path();
+                  private final float density;
+
+                  PosterBackground(float density) {
+                      this.density = density;
+                  }
+
+                  private void band(Canvas c, float x, float bw, float h, int color) {
+                      float skew = h * 0.35f;
+                      path.reset();
+                      path.moveTo(x + skew, 0);
+                      path.lineTo(x + skew + bw, 0);
+                      path.lineTo(x + bw, h);
+                      path.lineTo(x, h);
+                      path.close();
+                      p.setStyle(Paint.Style.FILL);
+                      p.setColor(color);
+                      c.drawPath(path, p);
+                  }
+
+                  @Override
+                  public void draw(Canvas c) {
+                      Rect b = getBounds();
+                      float w = b.width(), h = b.height();
+                      p.setStyle(Paint.Style.FILL);
+                      p.setColor(BASE);
+                      c.drawRect(b, p);
+                      band(c, w * 0.52f, w * 0.014f, h, 0x1FFF7A1A);
+                      band(c, w * 0.62f, w * 0.07f, h, 0x148FA0FF);
+
+                      float size = Math.min(w * 0.55f, h * 0.26f);
+                      p.setStyle(Paint.Style.STROKE);
+                      p.setStrokeWidth(2f * density);
+                      p.setColor(0x2E8FA0FF);
+                      p.setTextSize(size);
+                      p.setTextAlign(Paint.Align.CENTER);
+                      p.setTypeface(Typeface.DEFAULT_BOLD);
+                      float cx = w - size * 0.42f;
+                      c.drawText("\u9244", cx, size * 1.0f, p);
+                      c.drawText("\u62F3", cx, size * 2.0f, p);
+                  }
+
+                  @Override
+                  public void setAlpha(int alpha) {
+                  }
+
+                  @Override
+                  public void setColorFilter(ColorFilter cf) {
+                  }
+
+                  @Override
+                  public int getOpacity() {
+                      return PixelFormat.OPAQUE;
+                  }
+              }
+          }
+          JAVA_EOF
+          python3 patch.py .
+          base64 -d <<'ICON_EOF' | tar xz -C android/normal/res
+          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
+          ICON_EOF
+          git status --short | head -30
+
+      - name: Bangun APK
+        run: ./gradlew assembleNormalOptimized --stacktrace
+
+      - name: Kemas APK
+        run: |
+          mkdir out
+          find android/build -name '*.apk'
+          APK=$(find android/build -name '*.apk' | head -1)
+          test -n "$APK"
+          cp "$APK" out/Tekken6.apk
+          ls -la out
+
+      - name: Simpan sebagai artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: Tekken6-APK
+          path: out/Tekken6.apk
+
+      - name: Terbitkan APK di halaman Releases
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "tekken6-build-${{ github.run_number }}" out/Tekken6.apk \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Tekken 6 (build ${{ github.run_number }})" \
+            --notes "APK mandiri: PPSSPP v2.0 dengan peluncur Tekken 6. Unduh Tekken6.apk di bawah ini."
